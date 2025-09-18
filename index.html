@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0ea5e9" />
+  <link rel="manifest" href="manifest.webmanifest">
+  <title>Simple Vault</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root{ --radius:18px }
+    html, body { height: 100%; background:#0b1220; }
+    .card { background:#0f172a; border-radius: var(--radius); box-shadow: 0 10px 30px rgba(0,0,0,.25); }
+    .ink { color:#e5e7eb }
+    .muted { color:#94a3b8 }
+    .btn { border-radius: 16px; padding: .7rem 1rem; }
+    input, select, textarea { background:#0b1220; color:#e5e7eb; border:1px solid #1f2937; border-radius:12px; padding:.6rem .8rem; width:100% }
+    input::placeholder { color:#64748b }
+    .row { display:grid; grid-template-columns:1fr 1fr; gap:.75rem }
+    @media (orientation:landscape) {
+      #listSection { display:block }
+      #editSection { display:none }
+    }
+  </style>
+</head>
+<body class="ink">
+  <div class="max-w-lg mx-auto p-4 space-y-4">
+    <header class="flex items-center justify-between">
+      <h1 class="text-xl font-semibold">🔐 Simple Vault</h1>
+      <button id="installBtn" class="btn bg-sky-600 hover:bg-sky-500">Install</button>
+    </header>
+
+    <div class="card p-4 space-y-3" id="authCard">
+      <p class="muted text-sm">First time? Set a recovery password. Returning? Unlock with biometrics (if available) or with your recovery password.</p>
+      <div class="row">
+        <input id="recoveryPassword" type="password" placeholder="Set/enter recovery password" autocomplete="new-password">
+        <button id="setupBtn" class="btn bg-emerald-600 hover:bg-emerald-500">Setup / Unlock</button>
+      </div>
+      <button id="bioBtn" class="btn bg-indigo-600 hover:bg-indigo-500 w-full">Unlock with Face/Touch ID / device PIN</button>
+      <p class="text-xs muted">Biometric unlock uses passkeys (WebAuthn). If your browser prompts to save a passkey, accept it for quick unlock next time.</p>
+      <p class="text-xs text-amber-300">Note: For maximum portability, always remember your recovery password. Importing on a new device requires it.</p>
+    </div>
+
+    <section id="listSection" class="hidden card p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <h2 class="text-lg font-semibold">Your items</h2>
+        <div class="flex gap-2">
+          <input id="search" placeholder="Search..." class="w-40" />
+          <button id="addBtn" class="btn bg-sky-600 hover:bg-sky-500">Add</button>
+        </div>
+      </div>
+      <div class="flex gap-2">
+        <button id="exportBtn" class="btn bg-zinc-700 hover:bg-zinc-600">Export (Encrypted)</button>
+        <label class="btn bg-zinc-700 hover:bg-zinc-600 cursor-pointer">
+          Import <input id="importFile" type="file" class="hidden" accept="application/json">
+        </label>
+        <button id="lockBtn" class="btn bg-rose-700 hover:bg-rose-600">Lock</button>
+      </div>
+      <ul id="list" class="space-y-2"></ul>
+    </section>
+
+    <section id="editSection" class="hidden card p-4 space-y-3">
+      <h2 class="text-lg font-semibold" id="formTitle">New entry</h2>
+      <div class="space-y-3">
+        <input id="appName" placeholder="Application name" />
+        <input id="appUrl" placeholder="Application URL (https://...)" />
+        <input id="userId" placeholder="User ID / Email" autocomplete="username" />
+        <div class="row">
+          <input id="password" placeholder="Password" type="text" autocomplete="new-password" />
+          <button id="copyPw" class="btn bg-zinc-700 hover:bg-zinc-600">Copy</button>
+        </div>
+        <details class="bg-[#0b1220] rounded-xl p-3">
+          <summary class="cursor-pointer">Password generator</summary>
+          <div class="mt-3 space-y-2">
+            <div class="row">
+              <label class="muted text-sm">Length <input id="pwLen" type="number" min="8" max="128" value="16"></label>
+              <div class="flex gap-3 items-center">
+                <label class="muted text-sm"><input id="incUpper" type="checkbox" checked> Upper</label>
+                <label class="muted text-sm"><input id="incLower" type="checkbox" checked> Lower</label>
+                <label class="muted text-sm"><input id="incNum" type="checkbox" checked> Numbers</label>
+                <label class="muted text-sm"><input id="incSym" type="checkbox"> Symbols</label>
+              </div>
+            </div>
+            <button id="genPw" class="btn bg-emerald-700 hover:bg-emerald-600 w-full">Generate</button>
+          </div>
+        </details>
+        <textarea id="notes" rows="3" placeholder="Notes (optional)"></textarea>
+        <div class="flex gap-2">
+          <button id="saveBtn" class="btn bg-emerald-600 hover:bg-emerald-500">Save</button>
+          <button id="cancelBtn" class="btn bg-zinc-700 hover:bg-zinc-600">Cancel</button>
+          <button id="deleteBtn" class="btn bg-rose-700 hover:bg-rose-600 hidden">Delete</button>
+        </div>
+      </div>
+    </section>
+
+    <footer class="text-center text-xs muted">
+      <p>All data is encrypted locally with AES‑GCM. Biometric unlock via passkeys (WebAuthn) when available.</p>
+    </footer>
+  </div>
+
+<script>
+/** ---------- Utilities ---------- **/
+const $ = sel => document.querySelector(sel);
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const DB_KEY = 'simple-vault-v1';
+const STORE = 'vault';
+const DEVICE_WRAP_STORE = 'deviceWrap';
+let sessionMasterKey = null; // CryptoKey in-memory after unlock
+let currentEditingId = null;
+let deferredPrompt = null; // PWA install
+
+/** ---------- PWA install ---------- **/
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredPrompt = e;
+  $('#installBtn').classList.remove('hidden');
+});
+$('#installBtn').addEventListener('click', async () => {
+  if (deferredPrompt) {
+    deferredPrompt.prompt();
+    deferredPrompt = null;
+  } else {
+    alert('Use your browser menu: Add to Home Screen');
+  }
+});
+
+/** ---------- IndexedDB helpers ---------- **/
+function idb() {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(DB_KEY, 1);
+    open.onupgradeneeded = () => {
+      const db = open.result;
+      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+      if (!db.objectStoreNames.contains(DEVICE_WRAP_STORE)) db.createObjectStore(DEVICE_WRAP_STORE);
+    };
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+}
+async function idbGet(store, key) {
+  const db = await idb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, 'readonly');
+    const req = tx.objectStore(store).get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbSet(store, key, val) {
+  const db = await idb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, 'readwrite');
+    const req = tx.objectStore(store).put(val, key);
+    req.onsuccess = () => resolve(true);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+/** ---------- Crypto helpers ---------- **/
+async function deriveKeyFromPassword(password, salt) {
+  const baseKey = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    {name:'PBKDF2', salt, iterations: 250000, hash: 'SHA-256'},
+    baseKey,
+    {name:'AES-GCM', length: 256},
+    false,
+    ['encrypt','decrypt']
+  );
+}
+async function aesEncrypt(key, data) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, data);
+  return {iv: Array.from(iv), ct: Array.from(new Uint8Array(ct))};
+}
+async function aesDecrypt(key, ivArr, ctArr) {
+  const iv = new Uint8Array(ivArr);
+  const ct = new Uint8Array(ctArr);
+  const pt = await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, ct);
+  return new Uint8Array(pt);
+}
+async function generateMasterKeyBytes() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return bytes;
+}
+async function importAesKey(bytes, usages=['encrypt','decrypt']) {
+  return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, usages);
+}
+
+/** ---------- Vault state ---------- **/
+async function loadVault() {
+  const rec = await idbGet(STORE, 'vault');
+  return rec || null;
+}
+async function saveVaultPayload(payload) {
+  await idbSet(STORE, 'vault', payload);
+}
+
+/** ---------- Device wrap (optional) ---------- **/
+async function getOrCreateDeviceWrappingKey() {
+  let jwk = await idbGet(DEVICE_WRAP_STORE, 'wrapKey');
+  if (!jwk) {
+    const k = await crypto.subtle.generateKey({name:'AES-GCM', length:256}, true, ['encrypt','decrypt']);
+    jwk = await crypto.subtle.exportKey('jwk', k);
+    await idbSet(DEVICE_WRAP_STORE, 'wrapKey', jwk);
+  }
+  return crypto.subtle.importKey('jwk', jwk, {name:'AES-GCM'}, false, ['encrypt','decrypt']);
+}
+async function deviceWrap(bytes) {
+  const wrapKey = await getOrCreateDeviceWrappingKey();
+  const {iv, ct} = await aesEncrypt(wrapKey, bytes);
+  return {iv, ct};
+}
+async function deviceUnwrap(obj) {
+  try {
+    const wrapKey = await getOrCreateDeviceWrappingKey();
+    const pt = await aesDecrypt(wrapKey, obj.iv, obj.ct);
+    return pt;
+  } catch(e) {
+    return null;
+  }
+}
+
+/** ---------- WebAuthn (passkeys) simplified gate ---------- **/
+const CRED_ID_KEY = 'webauthn_cred_id';
+function bufToB64(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))); }
+function b64ToBuf(b64) { return Uint8Array.from(atob(b64), c=>c.charCodeAt(0)); }
+
+async function createPasskey(userName='SimpleVault User') {
+  if (!window.PublicKeyCredential) throw new Error('WebAuthn not supported');
+  const userId = crypto.getRandomValues(new Uint8Array(16));
+  const publicKey = {
+    challenge: crypto.getRandomValues(new Uint8Array(32)),
+    rp: { name: 'Simple Vault' },
+    user: { id: userId, name: userName, displayName: userName },
+    pubKeyCredParams: [{ type: 'public-key', alg: -7 }], // ES256
+    authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'preferred' },
+    timeout: 60000,
+  };
+  const cred = await navigator.credentials.create({ publicKey });
+  const rawIdB64 = bufToB64(cred.rawId);
+  localStorage.setItem(CRED_ID_KEY, rawIdB64);
+  return true;
+}
+
+async function verifyPasskey() {
+  if (!window.PublicKeyCredential) throw new Error('WebAuthn not supported');
+  const rawIdB64 = localStorage.getItem(CRED_ID_KEY);
+  if (!rawIdB64) throw new Error('No passkey registered yet');
+  const allowId = b64ToBuf(rawIdB64);
+  const publicKey = {
+    challenge: crypto.getRandomValues(new Uint8Array(32)),
+    allowCredentials: [{ type: 'public-key', id: allowId, transports: ['internal'] }],
+    userVerification: 'required',
+    timeout: 60000,
+  };
+  const assertion = await navigator.credentials.get({ publicKey });
+  // If no error is thrown, user verification passed (biometric / PIN)
+  return true;
+}
+
+/** ---------- App data model ---------- **/
+function emptyVaultData() { return { items: [], updatedAt: Date.now() }; }
+function renderList(data) {
+  const q = ($('#search').value || '').toLowerCase();
+  const list = $('#list');
+  list.innerHTML = '';
+  const items = data.items
+    .filter(it => !q || (it.name?.toLowerCase().includes(q) || it.url?.toLowerCase().includes(q) || it.user?.toLowerCase().includes(q)))
+    .sort((a,b)=> (a.name||'').localeCompare(b.name||''));
+
+  if (items.length === 0) {
+    list.innerHTML = '<li class="muted text-sm">No entries yet.</li>';
+    return;
+  }
+  for (const it of items) {
+    const li = document.createElement('li');
+    li.className = 'bg-[#0b1220] rounded-xl p-3';
+    li.innerHTML = \`
+      <div class="flex items-center justify-between">
+        <div>
+          <div class="font-medium">\${it.name || '(no name)'}</div>
+          <div class="muted text-xs">\${it.url || ''}</div>
+          <div class="muted text-xs">\${it.user || ''}</div>
+        </div>
+        <div class="flex gap-2">
+          <button class="btn bg-zinc-700 hover:bg-zinc-600" data-act="copy" title="Copy password">Copy</button>
+          <button class="btn bg-sky-700 hover:bg-sky-600" data-act="edit">Edit</button>
+        </div>
+      </div>\`;
+    li.dataset.id = it.id;
+    list.appendChild(li);
+  }
+}
+
+/** ---------- Vault encryption / save ---------- **/
+async function encryptAndSave(data, masterKeyBytes, recoveryPassword) {
+  const masterKey = await importAesKey(masterKeyBytes);
+  const pt = enc.encode(JSON.stringify(data));
+  const payload = await aesEncrypt(masterKey, pt);
+
+  // Also save a recovery-wrapped master key using PBKDF2
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const recoveryKey = await deriveKeyFromPassword(recoveryPassword, salt);
+  const wrapped = await aesEncrypt(recoveryKey, masterKeyBytes);
+
+  // Optionally add a device-wrap to speed local unlocks (still requires passkey check)
+  const deviceWrapped = await deviceWrap(masterKeyBytes);
+
+  await saveVaultPayload({
+    vault: payload,
+    meta: { salt: Array.from(salt), updatedAt: Date.now() },
+    recoveryWrap: wrapped,
+    deviceWrap: deviceWrapped,
+    version: 1
+  });
+}
+
+async function unlockWithRecoveryPassword(recoveryPassword) {
+  const rec = await loadVault();
+  if (!rec) {
+    // Create fresh vault
+    const masterKeyBytes = await generateMasterKeyBytes();
+    sessionMasterKey = await importAesKey(masterKeyBytes);
+    await encryptAndSave(emptyVaultData(), masterKeyBytes, recoveryPassword);
+    return emptyVaultData();
+  } else {
+    const salt = new Uint8Array(rec.meta.salt);
+    const recKey = await deriveKeyFromPassword(recoveryPassword, salt);
+    try {
+      const mkBytes = await aesDecrypt(recKey, rec.recoveryWrap.iv, rec.recoveryWrap.ct);
+      sessionMasterKey = await importAesKey(mkBytes);
+      const pt = await aesDecrypt(sessionMasterKey, rec.vault.iv, rec.vault.ct);
+      return JSON.parse(dec.decode(pt));
+    } catch (e) {
+      throw new Error('Invalid recovery password');
+    }
+  }
+}
+
+async function unlockWithBiometric() {
+  await verifyPasskey(); // throws if fails
+  const rec = await loadVault();
+  if (!rec) {
+    // First-time: register passkey and initialize with a temp recovery password prompt
+    throw new Error('No vault yet. Set a recovery password first.');
+  }
+  // Try device wrap
+  const mkBytes = await deviceUnwrap(rec.deviceWrap);
+  if (!mkBytes) {
+    throw new Error('Local device wrap missing. Use recovery password once to re-create it.');
+  }
+  sessionMasterKey = await importAesKey(mkBytes);
+  const pt = await aesDecrypt(sessionMasterKey, rec.vault.iv, rec.vault.ct);
+  return JSON.parse(dec.decode(pt));
+}
+
+async function saveData(data, recoveryPassword) {
+  const mkBytes = new Uint8Array(await crypto.subtle.exportKey('raw', sessionMasterKey));
+  await encryptAndSave(data, mkBytes, recoveryPassword);
+}
+
+/** ---------- UI actions ---------- **/
+let currentData = null;
+$('#setupBtn').addEventListener('click', async () => {
+  const pwd = $('#recoveryPassword').value;
+  if (!pwd) { alert('Please enter a recovery password'); return; }
+  try {
+    currentData = await unlockWithRecoveryPassword(pwd);
+    // Try to create a passkey if none exists
+    if (window.PublicKeyCredential && !localStorage.getItem(CRED_ID_KEY)) {
+      try { await createPasskey(); } catch {}
+    }
+    $('#authCard').classList.add('hidden');
+    $('#listSection').classList.remove('hidden');
+    renderList(currentData);
+  } catch (e) {
+    alert(e.message);
+  }
+});
+$('#bioBtn').addEventListener('click', async () => {
+  try {
+    currentData = await unlockWithBiometric();
+    $('#authCard').classList.add('hidden');
+    $('#listSection').classList.remove('hidden');
+    renderList(currentData);
+  } catch (e) {
+    alert(e.message);
+  }
+});
+
+$('#addBtn').addEventListener('click', () => {
+  currentEditingId = null;
+  $('#formTitle').textContent = 'New entry';
+  $('#appName').value = '';
+  $('#appUrl').value = '';
+  $('#userId').value = '';
+  $('#password').value = '';
+  $('#notes').value = '';
+  $('#deleteBtn').classList.add('hidden');
+  $('#editSection').classList.remove('hidden');
+});
+
+$('#list').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button');
+  const li = e.target.closest('li');
+  if (!btn || !li) return;
+  const id = li.dataset.id;
+  const item = currentData.items.find(x => x.id === id);
+  if (!item) return;
+  if (btn.dataset.act === 'copy') {
+    await navigator.clipboard.writeText(item.password || '');
+    btn.textContent = 'Copied';
+    setTimeout(()=> btn.textContent='Copy', 1000);
+  }
+  if (btn.dataset.act === 'edit') {
+    currentEditingId = id;
+    $('#formTitle').textContent = 'Edit entry';
+    $('#appName').value = item.name || '';
+    $('#appUrl').value = item.url || '';
+    $('#userId').value = item.user || '';
+    $('#password').value = item.password || '';
+    $('#notes').value = item.notes || '';
+    $('#deleteBtn').classList.remove('hidden');
+    $('#editSection').classList.remove('hidden');
+  }
+});
+
+$('#saveBtn').addEventListener('click', async () => {
+  const entry = {
+    id: currentEditingId || crypto.randomUUID(),
+    name: $('#appName').value.trim(),
+    url: $('#appUrl').value.trim(),
+    user: $('#userId').value.trim(),
+    password: $('#password').value,
+    notes: $('#notes').value.trim(),
+    updatedAt: Date.now()
+  };
+  if (!entry.name) { alert('Name required'); return; }
+  if (!currentEditingId) {
+    currentData.items.push(entry);
+  } else {
+    const idx = currentData.items.findIndex(x => x.id === currentEditingId);
+    if (idx >= 0) currentData.items[idx] = entry;
+  }
+  // require recovery password to save (so wraps can be refreshed)
+  const pwd = $('#recoveryPassword').value;
+  if (!pwd) { alert('Enter recovery password to save changes'); return; }
+  await saveData(currentData, pwd);
+  $('#editSection').classList.add('hidden');
+  renderList(currentData);
+});
+
+$('#deleteBtn').addEventListener('click', async () => {
+  if (!currentEditingId) return;
+  if (!confirm('Delete this entry?')) return;
+  currentData.items = currentData.items.filter(x => x.id !== currentEditingId);
+  const pwd = $('#recoveryPassword').value;
+  if (!pwd) { alert('Enter recovery password to save changes'); return; }
+  await saveData(currentData, pwd);
+  $('#editSection').classList.add('hidden');
+  renderList(currentData);
+});
+$('#cancelBtn').addEventListener('click', () => $('#editSection').classList.add('hidden'));
+
+$('#genPw').addEventListener('click', () => {
+  const len = Math.max(8, Math.min(128, parseInt($('#pwLen').value)||16));
+  const upper = $('#incUpper').checked ? 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' : '';
+  const lower = $('#incLower').checked ? 'abcdefghijklmnopqrstuvwxyz' : '';
+  const num = $('#incNum').checked ? '0123456789' : '';
+  const sym = $('#incSym').checked ? '!@#$%^&*()_-+=[]{}|;:,.<>?/~' : '';
+  const pool = upper + lower + num + sym;
+  if (!pool) { alert('Select at least one character set'); return; }
+  const arr = new Uint32Array(len);
+  crypto.getRandomValues(arr);
+  let pw = '';
+  for (let i=0;i<len;i++) pw += pool[arr[i] % pool.length];
+  $('#password').value = pw;
+});
+
+$('#copyPw').addEventListener('click', async () => {
+  const v = $('#password').value;
+  await navigator.clipboard.writeText(v);
+  $('#copyPw').textContent = 'Copied';
+  setTimeout(()=> $('#copyPw').textContent='Copy', 1000);
+});
+
+$('#search').addEventListener('input', () => renderList(currentData||emptyVaultData()));
+
+$('#exportBtn').addEventListener('click', async () => {
+  if (!currentData) return;
+  const rec = await loadVault();
+  const blob = new Blob([JSON.stringify(rec, null, 2)], {type:'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'simple-vault-backup.json';
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+$('#importFile').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const text = await file.text();
+  let obj;
+  try { obj = JSON.parse(text); } catch { alert('Invalid file'); return; }
+  if (!obj?.vault || !obj?.recoveryWrap) { alert('Invalid backup'); return; }
+  await idbSet(STORE, 'vault', obj);
+  alert('Imported. Unlock with your recovery password.');
+  location.reload();
+});
+
+$('#lockBtn').addEventListener('click', () => {
+  sessionMasterKey = null;
+  currentData = null;
+  $('#listSection').classList.add('hidden');
+  $('#authCard').classList.remove('hidden');
+});
+
+/** ---------- Service worker ---------- **/
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js');
+}
+</script>
+</body>
+</html>
